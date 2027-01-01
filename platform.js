@@ -147,51 +147,74 @@ async function open() {
 
 /* 말하기: 브라우저의 음성 인식 */
 const SR = self.SpeechRecognition || self.webkitSpeechRecognition;
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+/* iOS 27 오류(WebKit 321436): 인식을 stop()/abort()로 한 번이라도 끊으면 다음부터 소리가 전달되지 않습니다.
+   그래서 아이폰에서는 시작 전에 짧은 안내 음성을 내고, 인식은 스스로 끝날 때까지 끊지 않습니다. */
+function cue(text, lang, cancelled) {
+  return new Promise(ok => {
+    const S = self.speechSynthesis; if (!S || !text) return ok('none');
+    const u = window.cueVoice = new SpeechSynthesisUtterance(text); let over = false;
+    const end = r => { if (over) return; over = true; clearTimeout(t); u.onstart = u.onend = u.onerror = null; ok(r) };
+    let t = setTimeout(() => { S.cancel(); end('silent') }, 3000);
+    u.lang = lang; u.rate = 1.1; const v = S.getVoices().find(v => v.lang.replace('_', '-') === lang); if (v) u.voice = v;
+    u.onstart = () => { clearTimeout(t); t = setTimeout(() => { S.cancel(); end('stuck') }, 4000 + text.length * 250) };
+    u.onend = () => end('ok'); u.onerror = () => end('error');
+    cancelled(() => { S.cancel(); end('cancelled') });
+    if (S.speaking || S.pending) S.cancel(); S.resume(); S.speak(u);
+  });
+}
 function dictation() {
   if (!SR) return null;
   const on = {}; let now = null, state = 'idle', worked = false;
   const set = (s, reason, detail) => { state = s; on.state?.({state: s, reason, detail}) };
-  document.addEventListener('visibilitychange', () => { if (document.hidden) now?.end('hidden') });
+  if (!IOS) document.addEventListener('visibilitychange', () => { if (document.hidden) now?.cut('hidden') });
   return {
+    gentle: IOS,
     onPartial: f => on.partial = f, onFinal: f => on.final = f, onState: f => on.state = f, active: () => state !== 'idle',
-    async start({language = 'en'} = {}) {
+    async start({language = 'en', say = ''} = {}) {
       if (now) return;
-      // 아이폰은 끝났다는 신호(onend)를 안 보낼 때가 있어, 매번 새로 만들고 시간 제한으로 직접 끝냅니다.
-      const rec = new SR(); let live = '', n = 0, timer = 0, why = 'stopped', detail = '';
+      let rec = null, live = '', n = 0, got = 0, timer = 0, why = 'stopped', code = '', ended = false, skip = null, voice = 'none', t0 = 0;
       const wait = (ms, f) => { clearTimeout(timer); timer = setTimeout(f, ms) };
       const me = now = {
-        end(reason, code) {
+        finish(reason) {
           if (now !== me) return;
           now = null; clearTimeout(timer);
-          rec.onstart = rec.onresult = rec.onerror = rec.onend = null;
-          try { rec.abort() } catch {}
+          if (rec) rec.onstart = rec.onresult = rec.onerror = rec.onend = null;
           if (live.trim() && reason !== 'hidden') on.final?.({text: ' ' + live.trim()});
-          set('idle', reason, code);
+          set('idle', reason, [code || 'end', 'v:' + voice, 'r:' + got, t0 ? Math.round((Date.now() - t0) / 1000) + 's' : ''].join(' ').trim());
         },
+        cut(reason) { if (rec && !ended) try { rec.abort() } catch {} me.finish(reason) },
         stop() {
-          if (state === 'starting') return me.end('stopped', 'cancelled');
+          if (skip) { skip(); return }
+          if (state === 'starting' && !IOS) return me.cut('cancelled');
           if (state !== 'listening') return;
-          set('finishing'); try { rec.stop() } catch {}
-          wait(1500, () => me.end(why, detail));
+          set('finishing');
+          // 아이폰: 끊지 않고 기다립니다. 끝내 안 끝나면 그때만 끊습니다.
+          if (IOS) wait(6000, () => { code = code || 'no-end'; me.cut(got ? 'stopped' : 'deaf') });
+          else { try { rec.stop() } catch {} wait(1500, () => me.cut(why)) }
         }
       };
-      rec.lang = language === 'en' ? 'en-US' : language; rec.interimResults = true; rec.continuous = false;
-      rec.onstart = () => { if (state !== 'starting') return; set('listening'); wait(10000, () => me.stop()) };
+      set('starting');
+      if (IOS) { voice = await cue(say, 'ko-KR', f => skip = f); skip = null; if (voice === 'cancelled') return me.finish('cancelled') }
+      if (now !== me) return;
+      rec = new SR(); rec.lang = language === 'en' ? 'en-US' : language; rec.interimResults = true; rec.continuous = !IOS;
+      const quiet = () => IOS ? wait(20000, () => { code = code || 'no-sound'; me.cut('deaf') }) : wait(12000, () => me.stop());
+      rec.onstart = () => { if (state !== 'starting') return; t0 = Date.now(); set('listening'); quiet() };
       rec.onresult = e => {
-        if (state === 'starting') set('listening');
-        live = '';
+        if (state === 'starting') { t0 = Date.now(); set('listening') }
+        live = ''; got++; worked = true;
         for (let i = 0; i < e.results.length; i++) { const r = e.results[i], t = r[0].transcript; if (r.isFinal) { if (i >= n && t.trim()) { n = i + 1; on.final?.({text: ' ' + t.trim()}) } } else live += ' ' + t }
-        worked = true; on.partial?.({text: live.trim()});
-        if (state === 'listening') wait(3000, () => me.stop());
+        on.partial?.({text: live.trim()});
+        if (state === 'listening') IOS ? wait(10000, () => { code = code || 'no-end'; me.cut('stopped') }) : wait(5000, () => me.stop());
       };
       rec.onerror = e => {
-        detail = e.error;
+        code = e.error;
         why = e.error === 'not-allowed' && !worked ? 'not_granted' : e.error === 'no-speech' || e.error === 'aborted' ? 'stopped' : 'upstream_error';
-        wait(500, () => me.end(why, detail));
+        wait(2000, () => me.cut(why));
       };
-      rec.onend = () => me.end(why, detail);
-      set('starting'); wait(15000, () => me.end('upstream_error', 'start-timeout'));
-      try { rec.start() } catch (e) { me.end('upstream_error', e.name) }
+      rec.onend = () => { ended = true; me.finish(why) };
+      wait(15000, () => { code = 'start-timeout'; me.cut('upstream_error') });
+      try { rec.start() } catch (e) { ended = true; code = e.name; me.finish('upstream_error') }
     },
     async stop() { now?.stop() }
   };
