@@ -72,12 +72,19 @@ async function deck() {
   try {
     const r = await fetch('cards.json', {cache: 'no-cache'}); if (!r.ok) return;
     const seen = new Set(load('deck', [])), had = seen.size;
+    let changed = false;
     for (const c of await r.json()) {
-      if (typeof c.id !== 'string' || typeof c.ko !== 'string' || typeof c.en !== 'string' || seen.has(c.id)) continue;
+      if (typeof c.id !== 'string') continue;
+      const p = 'cards/' + c.id, old = mem[p], rev = c.rev || 0;
+      if (c.retired) { seen.add(c.id); if (old && !old.retired) { write(p, {...old, retired: true}, true); changed = true } continue }
+      if (typeof c.ko !== 'string' || typeof c.en !== 'string') continue;
+      const text = {ko: c.ko, en: c.en, note: c.note || '', url: c.url || '', key: c.key || '', kko: c.kko || '', hl: c.hl || '', rev};
+      if (old) { if (rev > (old.rev || 0)) { write(p, {...old, ...text}, true); changed = true } }
+      else if (!seen.has(c.id)) { write(p, {...text, created: c.created || Date.now(), srs: null, learned: null}, true); changed = true }
       seen.add(c.id);
-      if (!('cards/' + c.id in mem)) write('cards/' + c.id, {ko: c.ko, en: c.en, note: c.note || '', url: c.url || '', created: c.created || Date.now(), srs: null, learned: null}, true);
     }
-    if (seen.size !== had) { keep('store', mem); keep('deck', [...seen]); tell() }
+    if (changed) { keep('store', mem); tell() }
+    if (changed || seen.size !== had) keep('deck', [...seen]);
   } catch {}
 }
 async function give(name, text, type) {
@@ -142,26 +149,51 @@ async function open() {
 const SR = self.SpeechRecognition || self.webkitSpeechRecognition;
 function dictation() {
   if (!SR) return null;
-  const on = {}; let rec = null, state = 'idle';
-  const set = (s, reason) => { state = s; on.state?.({state: s, reason}) };
+  const on = {}; let now = null, state = 'idle', worked = false;
+  const set = (s, reason, detail) => { state = s; on.state?.({state: s, reason, detail}) };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) now?.end('hidden') });
   return {
     onPartial: f => on.partial = f, onFinal: f => on.final = f, onState: f => on.state = f, active: () => state !== 'idle',
     async start({language = 'en'} = {}) {
-      if (rec) return;
-      let live = '', why = 'stopped', n = 0;
-      rec = new SR(); rec.lang = language === 'en' ? 'en-US' : language; rec.interimResults = true; rec.continuous = false;
-      rec.onstart = () => { if (state === 'starting') set('listening') };
-      rec.onresult = e => {
-        live = '';
-        for (let i = 0; i < e.results.length; i++) { const r = e.results[i], t = r[0].transcript; if (r.isFinal) { if (i >= n) { n = i + 1; on.final?.({text: ' ' + t.trim()}) } } else live += ' ' + t }
-        on.partial?.({text: live.trim()});
+      if (now) return;
+      // 아이폰은 끝났다는 신호(onend)를 안 보낼 때가 있어, 매번 새로 만들고 시간 제한으로 직접 끝냅니다.
+      const rec = new SR(); let live = '', n = 0, timer = 0, why = 'stopped', detail = '';
+      const wait = (ms, f) => { clearTimeout(timer); timer = setTimeout(f, ms) };
+      const me = now = {
+        end(reason, code) {
+          if (now !== me) return;
+          now = null; clearTimeout(timer);
+          rec.onstart = rec.onresult = rec.onerror = rec.onend = null;
+          try { rec.abort() } catch {}
+          if (live.trim() && reason !== 'hidden') on.final?.({text: ' ' + live.trim()});
+          set('idle', reason, code);
+        },
+        stop() {
+          if (state === 'starting') return me.end('stopped', 'cancelled');
+          if (state !== 'listening') return;
+          set('finishing'); try { rec.stop() } catch {}
+          wait(1500, () => me.end(why, detail));
+        }
       };
-      rec.onerror = e => { why = e.error === 'not-allowed' || e.error === 'service-not-allowed' ? 'not_granted' : e.error === 'no-speech' || e.error === 'aborted' ? 'stopped' : 'upstream_error' };
-      rec.onend = () => { rec = null; if (live.trim()) on.final?.({text: ' ' + live.trim()}); set('idle', why) };
-      set('starting');
-      try { rec.start() } catch { rec = null; set('idle', 'upstream_error') }
+      rec.lang = language === 'en' ? 'en-US' : language; rec.interimResults = true; rec.continuous = false;
+      rec.onstart = () => { if (state !== 'starting') return; set('listening'); wait(10000, () => me.stop()) };
+      rec.onresult = e => {
+        if (state === 'starting') set('listening');
+        live = '';
+        for (let i = 0; i < e.results.length; i++) { const r = e.results[i], t = r[0].transcript; if (r.isFinal) { if (i >= n && t.trim()) { n = i + 1; on.final?.({text: ' ' + t.trim()}) } } else live += ' ' + t }
+        worked = true; on.partial?.({text: live.trim()});
+        if (state === 'listening') wait(3000, () => me.stop());
+      };
+      rec.onerror = e => {
+        detail = e.error;
+        why = e.error === 'not-allowed' && !worked ? 'not_granted' : e.error === 'no-speech' || e.error === 'aborted' ? 'stopped' : 'upstream_error';
+        wait(500, () => me.end(why, detail));
+      };
+      rec.onend = () => me.end(why, detail);
+      set('starting'); wait(15000, () => me.end('upstream_error', 'start-timeout'));
+      try { rec.start() } catch (e) { me.end('upstream_error', e.name) }
     },
-    async stop() { if (rec) { if (state === 'listening') set('finishing'); try { rec.stop() } catch {} } }
+    async stop() { now?.stop() }
   };
 }
 const downloads = {save: ({filename, data}) => give(filename, data, 'text/plain')};
